@@ -21,4 +21,9 @@ COPY --from=build /app/target/*.jar app.jar
 
 EXPOSE 8080
 
+# A small machine shared with other sites: one collector thread, a bounded heap, smaller thread
+# stacks and code cache. Without these the JVM sizes itself from the whole machine's memory.
+# JAVA_TOOL_OPTIONS so that a compose file can override the values without rebuilding.
+ENV JAVA_TOOL_OPTIONS="-XX:+UseSerialGC -Xms64m -Xmx256m -Xss512k -XX:ReservedCodeCacheSize=64m -XX:MaxDirectMemorySize=64m -XX:+ExitOnOutOfMemoryError"
+
 ENTRYPOINT ["java", "-jar", "app.jar"]

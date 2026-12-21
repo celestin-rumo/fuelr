@@ -38,6 +38,11 @@ services:
       - traefik-proxy
       - app-internal
 
+    # Hard ceiling. The server shares the machine with other sites: a leak
+    # restarts this container instead of slowing every site down. Normal use
+    # stays well below.
+    mem_limit: 384m
+
     restart: unless-stopped
 
   backend:
@@ -89,6 +94,10 @@ services:
     networks:
       - app-internal
 
+    # Hard ceiling: heap (256 MB, see JAVA_TOOL_OPTIONS in the image) plus what
+    # the JVM needs around it.
+    mem_limit: 768m
+
     restart: unless-stopped
 
     volumes:
@@ -104,6 +113,18 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-fuelr}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in the production .env file}
 
+    # A small database on a shared machine: less memory reserved up front and
+    # fewer possible connections than the defaults (128 MB, 100). The backend
+    # opens five at most; the nightly backup takes one more.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=30
+      - -c
+      - maintenance_work_mem=32MB
+
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
@@ -112,9 +133,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+      # A first start on a busy server can take longer than the retries allow.
+      start_period: 180s
 
     networks:
       - app-internal
+
+    # Hard ceiling, sized for the settings in `command` above.
+    mem_limit: 320m
 
     restart: unless-stopped
 

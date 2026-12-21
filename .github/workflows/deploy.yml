@@ -123,13 +123,21 @@ jobs:
         shell: bash
         run: |
           cd "${{ env.DEPLOY_PATH }}"
-          docker compose -f "${{ env.COMPOSE_PROD_FILE }}" pull
+          # One image at a time: the server is small and shared, and unpacking
+          # several images at once has starved the sites already running on it.
+          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "${{ env.COMPOSE_PROD_FILE }}" pull
 
       - name: Deploy containers
         shell: bash
         run: |
           cd "${{ env.DEPLOY_PATH }}"
           docker compose -f "${{ env.COMPOSE_PROD_FILE }}" up -d
+
+      # The deploy leaves the images it replaced behind, untagged. Only those
+      # are removed: never a volume, never an image another project still uses.
+      - name: Remove superseded images
+        shell: bash
+        run: docker image prune -f
 
   deploy-staging:
     # Triggers on pushes to dev (image tagged "staging"), or a manual dispatch
@@ -226,10 +234,18 @@ jobs:
         shell: bash
         run: |
           cd "${{ env.STAGING_DEPLOY_PATH }}"
-          docker compose -f "${{ env.COMPOSE_STAGING_FILE }}" pull
+          # One image at a time: the server is small and shared, and unpacking
+          # several images at once has starved the sites already running on it.
+          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "${{ env.COMPOSE_STAGING_FILE }}" pull
 
       - name: Deploy containers
         shell: bash
         run: |
           cd "${{ env.STAGING_DEPLOY_PATH }}"
           docker compose -f "${{ env.COMPOSE_STAGING_FILE }}" up -d
+
+      # The deploy leaves the images it replaced behind, untagged. Only those
+      # are removed: never a volume, never an image another project still uses.
+      - name: Remove superseded images
+        shell: bash
+        run: docker image prune -f

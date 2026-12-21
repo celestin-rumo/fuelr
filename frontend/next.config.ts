@@ -5,6 +5,13 @@ const withNextIntl = createNextIntlPlugin();
 
 const nextConfig: NextConfig = {
   /**
+   * Only the production image asks for it (Dockerfile.prod): the server then
+   * ships with the few files it really loads instead of the whole
+   * node_modules. `next start` (e2e, local) is unchanged.
+   */
+  output: process.env.NEXT_OUTPUT === "standalone" ? "standalone" : undefined,
+
+  /**
    * The e2e suite builds and serves its own copy of the app while the dev
    * container is still running from the same bind mount. Sharing one `.next`
    * means the production build wipes the dev server's chunks under it: the

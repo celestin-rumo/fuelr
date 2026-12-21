@@ -36,6 +36,8 @@ services:
       DB_URL: jdbc:postgresql://database:5432/fuelr
       DB_USERNAME: fuelr
       DB_PASSWORD: fuelr
+      # Print every SQL statement: useful here, off everywhere else.
+      SHOW_SQL: "true"
       MAIL_HOST: mailpit
       MAIL_PORT: 1025
       # Mailpit accepts any sender; staging and production must use the
