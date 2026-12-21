@@ -73,8 +73,11 @@ jobs:
         id: backup
         run: bash scripts/ops/backup.sh ${{ matrix.environment }} nightly
       # Une sauvegarde qu'on n'a jamais restaurée est une hypothèse : chaque nuit, elle l'est, à blanc.
+      # Seulement ce que cette nuit a produit : sans base en marche, ou avec une base vide admise (ALLOW_EMPTY),
+      # la sauvegarde réussit sans rien écrire, et il n'y a rien à vérifier — ce n'est pas un échec.
       - name: Vérification à blanc
-        run: bash scripts/ops/verify.sh ${{ matrix.environment }} "${{ steps.backup.outputs.name || 'latest' }}"
+        if: steps.backup.outputs.name != ''
+        run: bash scripts/ops/verify.sh ${{ matrix.environment }} "${{ steps.backup.outputs.name }}"
       - name: Copie hors serveur
         run: bash scripts/ops/offsite.sh push ${{ matrix.environment }}
 
