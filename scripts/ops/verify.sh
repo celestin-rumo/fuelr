@@ -23,7 +23,7 @@ if [ -f "$DIR/uploads.tar.gz" ]; then
 fi
 
 # Une base jetable, sans réseau, de la même image que celle qui a produit le dump (extensions comprises).
-IMAGE="$(grep '^database_image=' "$DIR/manifest.txt" | cut -d= -f2)"
+IMAGE="$(grep '^database_image=' "$DIR/manifest.txt" | cut -d= -f2 || true)"
 # L'image exacte, si elle est encore sur le serveur : son tag a pu passer depuis à une version plus récente.
 IMAGE_ID="$(grep '^database_image_id=' "$DIR/manifest.txt" | cut -d= -f2 || true)"
 if [ -n "$IMAGE_ID" ] && docker image inspect "$IMAGE_ID" > /dev/null 2>&1; then IMAGE="$IMAGE_ID"; fi
