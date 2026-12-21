@@ -734,17 +734,23 @@ the editor say *illustration*: a picture an image model drew is not a
 photograph of a dish somebody cooked, and the screen must not let it pass
 for one. Any upload replaces it and takes the origin with it.
 
-**A backup that has not been restored is a hypothesis.** `scripts/backup.sh`
-dumps Postgres, archives the `recipe_media` volume, and then restores the dump
-into a throwaway Postgres and counts what came back before keeping it — an
-empty database restores perfectly, so "it restored" is not the claim worth
-making. The database is dumped *first* and the photos second: a photo uploaded
-between the two is an orphan file in the archive, where the other order gives a
-row pointing at a file that is not in the backup. `pg_dump` runs inside the
-database container so its version can never trail the server's. The whole
-procedure — the timer, the off-host copy, the drill, the destructive restore —
-is `BACKUPS.md`, and `scripts/restore.sh` defaults to a drill because a restore
-nobody has run is a document rather than a procedure.
+**A backup that has not been restored is a hypothesis.** `scripts/ops/` and
+the Ops workflow are the same in every repository on the server: only
+`scripts/ops/env.sh` (paths, container names, the tables a backup counts, the
+pages asked for after a deploy) and the `Write .env` step of `deploy.yml`
+belong to Fuelr — a fix to anything else is made in all of them, not here.
+`backup.sh` dumps Postgres, archives the `recipe_media` volume and writes a
+manifest; `verify.sh` restores it into a throwaway Postgres every night and
+recounts, because an empty database restores perfectly and "it restored" is
+not the claim worth making. The database is dumped *first* and the photos
+second: a photo uploaded between the two is an orphan file in the archive,
+where the other order gives a row pointing at a file that is not in the
+backup. A table that must survive a restore goes into `COUNTED_TABLES`; a
+migration that grants to another role goes into `ROLES_SQL`. The whole
+procedure — nightly, before each deploy, restore, rollback, the off-site copy —
+is `docs/sauvegardes.md`. The deploy never runs `docker image prune -a` or
+`docker builder prune`: the server is shared, and they took other projects'
+images with them.
 
 **`ADMIN_EMAIL` names the operator, at every boot.** `AdminAccountInitializer`
 used to create an account and then never look again, so pointing the variable

@@ -110,23 +110,27 @@ docker compose -f docker-compose.staging.yml --env-file .env up -d
 ## Backups
 
 Two volumes hold everything that cannot be rebuilt: Postgres, and the recipe
-photos the database only stores paths into. `scripts/backup.sh` takes both —
-and restores the dump into a throwaway Postgres before keeping it, because an
-untested backup is a hypothesis.
+photos the database only stores paths into. Both are backed up by the same
+mechanism as every other project on the server — `scripts/ops/` and the **Ops**
+workflow: every night for production and staging, and before every deploy.
+Each night's backup is restored into a throwaway Postgres and recounted,
+because an untested backup is a hypothesis.
 
 ```bash
-./scripts/backup.sh                                   # nightly, via the systemd timer
-./scripts/restore.sh /var/backups/fuelr/<stamp>       # a drill: restores into a throwaway
-./scripts/restore.sh /var/backups/fuelr/<stamp> --into live   # the real thing, destructive
+scripts/ops/backup.sh production manual      # a backup now
+scripts/ops/list.sh production               # what there is
+scripts/ops/verify.sh production latest      # restore into a throwaway and recount
+CONFIRM=staging scripts/ops/restore.sh staging latest   # the real thing, destructive
 ```
 
-**[BACKUPS.md](BACKUPS.md) is the procedure** — installing the timer, sending a
-copy off the host, practising the restore, and putting one back for real. Read
-it before you need it.
+**[docs/sauvegardes.md](docs/sauvegardes.md) is the procedure** (in French, as
+in the other repositories): what is kept and for how long, restoring, rolling
+back to an earlier version, the encrypted off-site copy, and where the backups
+of the previous systemd timer still are. Read it before you need it.
 
-One thing it says loudly and is worth repeating here: until
-`FUELR_BACKUP_POST_HOOK` is configured, the backups sit on the same disk as the
-data. That covers a mistake and nothing that happens to the machine.
+One thing it says loudly and is worth repeating here: until the `OFFSITE_*`
+secrets are set, the backups sit on the same disk as the data. That covers a
+mistake and nothing that happens to the machine.
 
 ## CI/CD
 

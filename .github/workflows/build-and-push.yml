@@ -328,9 +328,20 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      # `--with-deps` runs `apt-get update`, and the runner image ships apt
+      # sources this job needs nothing from. One of them, packages.microsoft.com,
+      # answered 403 one day and took the whole run with it — so they are set
+      # aside first, and a mirror having a bad minute gets two more tries.
       - name: Install Playwright
         working-directory: frontend
-        run: npx playwright install --with-deps chromium
+        run: |
+          { grep -rl 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null || true; } | xargs -r sudo rm -f
+          for attempt in 1 2 3; do
+            npx playwright install --with-deps chromium && exit 0
+            echo "Playwright install failed (attempt $attempt), retrying in 20 s"
+            sleep 20
+          done
+          exit 1
 
       - name: Run e2e tests
         working-directory: frontend

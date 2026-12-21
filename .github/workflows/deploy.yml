@@ -2,6 +2,7 @@ name: Deploy on Server
 
 on:
   workflow_run:
+    # PROPRE AU PROJET : le nom du workflow qui construit les images.
     workflows: ["Build and Push Images"]
     types:
       - completed
@@ -22,26 +23,41 @@ on:
           - production
           - staging
 
-env:
-  DEPLOY_PATH: /home/infra-edge/fuelr
-  STAGING_DEPLOY_PATH: /home/infra-edge/fuelr-staging
-  COMPOSE_PROD_FILE: docker-compose.prod.yml
-  COMPOSE_STAGING_FILE: docker-compose.staging.yml
+# Ce fichier est le même dans tous les dépôts du serveur, à deux endroits près, marqués « PROPRE AU PROJET » :
+# le nom du workflow de construction ci-dessus, et l'étape « Write .env » de chaque job (ses secrets).
+# Où vit chaque environnement, le fichier compose, les pages demandées après le déploiement : scripts/ops/env.sh.
 
 jobs:
   deploy-production:
     # Pushes to dev are handled by deploy-staging below; everything else
     # (main, version tags, manual dispatch targeting production) goes to prod.
+    # Only a build started by a push deploys: a build run for a pull request or
+    # started by hand publishes nothing to the server by itself.
     if: >
       (github.event_name == 'workflow_dispatch' && inputs.environment == 'production') ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'dev')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'dev')
     runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 20
+    # Un seul travail à la fois sur un environnement : un déploiement, la sauvegarde de la nuit et une restauration
+    # (workflow Ops, même groupe) s'attendent au lieu de se croiser. Jamais d'annulation : un déploiement interrompu
+    # entre la sauvegarde et le démarrage laisserait l'environnement à moitié fait.
+    concurrency:
+      group: server-${{ github.repository }}-production
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: read
+    env:
+      ENVIRONMENT: production
     steps:
+      # Le commit qui a produit les images, pas la tête de la branche par
+      # défaut : un workflow_run s'exécute toujours depuis `main`, et sans ref
+      # la recette déployait les images de `dev` avec le compose et le .env de
+      # `main` — les réglages d'infra d'une version n'y arrivaient jamais.
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Set image tag
         id: vars
@@ -55,10 +71,16 @@ jobs:
 
           echo "image_tag=$IMAGE_TAG_TO_DEPLOY" >> "$GITHUB_OUTPUT"
 
+      # Le dossier de déploiement et le fichier compose de l'environnement viennent de scripts/ops/env.sh : un seul
+      # endroit les nomme, pour le déploiement comme pour les sauvegardes.
       - name: Prepare deploy directory
         shell: bash
-        run: mkdir -p "${{ env.DEPLOY_PATH }}"
+        run: |
+          source scripts/ops/env.sh "$ENVIRONMENT"
+          mkdir -p "$DEPLOY_PATH"
+          { echo "DEPLOY_PATH=$DEPLOY_PATH"; echo "COMPOSE_FILE=$COMPOSE_FILE"; } >> "$GITHUB_ENV"
 
+      # ── PROPRE AU PROJET : les secrets et variables de l'environnement ──
       - name: Write .env
         env:
           IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
@@ -76,7 +98,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HUGGINGFACE_KEY }}
         shell: bash
         run: |
-          cd "${{ env.DEPLOY_PATH }}"
+          cd "$DEPLOY_PATH"
 
           rm -f .env
           cat > .env <<EOF
@@ -93,19 +115,16 @@ jobs:
           HF_TOKEN=${HF_TOKEN}
           EOF
           chmod 600 .env
+      # ── fin de ce qui est propre au projet ──
 
       - name: Sync deployment compose file
         shell: bash
         run: |
-          install -Dm644 docker-compose.prod.yml "${{ env.DEPLOY_PATH }}/${{ env.COMPOSE_PROD_FILE }}"
+          install -Dm644 "$COMPOSE_FILE" "$DEPLOY_PATH/$COMPOSE_FILE"
 
-      # The runner lives on the server, and every release leaves the previous
-      # images behind: the disk filled up and a deploy died mid-pull with "No
-      # space left on device". Unused images and build cache go before each
-      # pull; what is running is never touched, and every image is in ghcr.
-      # Pulls were riding on a login somebody typed on the server once, and
-      # the day it stopped working every deploy died with "denied". The job
-      # signs in itself, with the token the run already holds.
+      # Les images sont privées sur ghcr.io : sans cette étape, le runner ne
+      # peut pas les tirer — et un pull refusé est arrivé sous la forme d'un job
+      # qui pend dix minutes puis tombe sans journal.
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -113,45 +132,87 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Make room
-        shell: bash
-        run: |
-          docker image prune -af || true
-          docker builder prune -af || true
-
       - name: Pull deployment images
         shell: bash
         run: |
-          cd "${{ env.DEPLOY_PATH }}"
-          # One image at a time: the server is small and shared, and unpacking
-          # several images at once has starved the sites already running on it.
-          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "${{ env.COMPOSE_PROD_FILE }}" pull
+          cd "$DEPLOY_PATH"
+          # Une image à la fois : le serveur est petit et partagé, et déballer
+          # quatre images d'un coup a affamé les sites qui y tournent déjà.
+          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "$COMPOSE_FILE" pull
+
+      # Une sauvegarde avant chaque déploiement de production : une version (vX.Y.Z) garde la sienne, à part de la
+      # rotation de la nuit — c'est celle qu'on restaure pour revenir à l'état d'avant la mise en production. Si elle
+      # échoue, le déploiement s'arrête ici, avant de toucher aux conteneurs (docs/sauvegardes.md).
+      - name: Back up before deploying
+        shell: bash
+        run: |
+          REF="${{ github.event.workflow_run.head_branch || inputs.image_tag }}"
+          case "$REF" in v*) LABEL="release-$REF" ;; *) LABEL="pre-deploy" ;; esac
+          bash scripts/ops/backup.sh "$ENVIRONMENT" "$LABEL"
 
       - name: Deploy containers
         shell: bash
         run: |
-          cd "${{ env.DEPLOY_PATH }}"
-          docker compose -f "${{ env.COMPOSE_PROD_FILE }}" up -d
+          cd "$DEPLOY_PATH"
+          docker compose -f "$COMPOSE_FILE" up -d
 
-      # The deploy leaves the images it replaced behind, untagged. Only those
-      # are removed: never a volume, never an image another project still uses.
+      # Un conteneur qui démarre n'est pas un site qui marche. La v0.7.0 est
+      # partie en production avec /recherche en erreur 500 : construction verte,
+      # déploiement vert, page cassée. On interroge donc les conteneurs par leur
+      # nom, depuis le réseau docker, puis les redirections publiques : les
+      # adresses sont dans scripts/ops/env.sh (SMOKE_CHECKS, SMOKE_REDIRECTS).
+      - name: Smoke check
+        shell: bash
+        run: bash scripts/ops/smoke.sh "$ENVIRONMENT"
+
+      # Chaque déploiement tire de nouvelles images ; les précédentes restent,
+      # sans étiquette. Le 11.10.2026, 382 d'entre elles (63 Go) avaient rempli
+      # le disque du serveur, et le déploiement de recette ne pouvait plus
+      # tirer. Seules les images pendantes partent : aucune image utilisée par
+      # un conteneur, ni aucune étiquetée — un retour arrière se retire de GHCR.
+      # Jamais `prune -a` ni `builder prune` ici : le serveur est partagé, ils
+      # emporteraient les images et le cache des autres projets.
       - name: Remove superseded images
+        if: success()
         shell: bash
         run: docker image prune -f
 
+      # Quand un conteneur ne démarre pas, la seule trace utile est son journal —
+      # et il est sur le serveur, pas dans GitHub. On le remonte ici.
+      - name: Container logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          cd "$DEPLOY_PATH"
+          docker compose -f "$COMPOSE_FILE" ps -a || true
+          docker compose -f "$COMPOSE_FILE" logs --tail 120 || true
+
   deploy-staging:
     # Triggers on pushes to dev (image tagged "staging"), or a manual dispatch
-    # that explicitly targets staging.
+    # that explicitly targets staging. Never on a build that was not a push.
     if: >
       (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging') ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'dev')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'dev')
     runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 20
+    # Voir la note du même endroit dans le job de production.
+    concurrency:
+      group: server-${{ github.repository }}-staging
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: read
+    env:
+      ENVIRONMENT: staging
     steps:
+      # Le commit qui a produit les images, pas la tête de la branche par
+      # défaut : un workflow_run s'exécute toujours depuis `main`, et sans ref
+      # la recette déployait les images de `dev` avec le compose et le .env de
+      # `main` — les réglages d'infra d'une version n'y arrivaient jamais.
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Set image tag
         id: vars
@@ -165,10 +226,16 @@ jobs:
 
           echo "image_tag=$IMAGE_TAG_TO_DEPLOY" >> "$GITHUB_OUTPUT"
 
+      # Le dossier de déploiement et le fichier compose de l'environnement viennent de scripts/ops/env.sh : un seul
+      # endroit les nomme, pour le déploiement comme pour les sauvegardes.
       - name: Prepare deploy directory
         shell: bash
-        run: mkdir -p "${{ env.STAGING_DEPLOY_PATH }}"
+        run: |
+          source scripts/ops/env.sh "$ENVIRONMENT"
+          mkdir -p "$DEPLOY_PATH"
+          { echo "DEPLOY_PATH=$DEPLOY_PATH"; echo "COMPOSE_FILE=$COMPOSE_FILE"; } >> "$GITHUB_ENV"
 
+      # ── PROPRE AU PROJET : les secrets et variables de l'environnement ──
       - name: Write .env
         env:
           IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
@@ -187,7 +254,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HUGGINGFACE_KEY }}
         shell: bash
         run: |
-          cd "${{ env.STAGING_DEPLOY_PATH }}"
+          cd "$DEPLOY_PATH"
 
           rm -f .env
           cat > .env <<EOF
@@ -204,19 +271,16 @@ jobs:
           HF_TOKEN=${HF_TOKEN}
           EOF
           chmod 600 .env
+      # ── fin de ce qui est propre au projet ──
 
       - name: Sync deployment compose file
         shell: bash
         run: |
-          install -Dm644 docker-compose.staging.yml "${{ env.STAGING_DEPLOY_PATH }}/${{ env.COMPOSE_STAGING_FILE }}"
+          install -Dm644 "$COMPOSE_FILE" "$DEPLOY_PATH/$COMPOSE_FILE"
 
-      # The runner lives on the server, and every release leaves the previous
-      # images behind: the disk filled up and a deploy died mid-pull with "No
-      # space left on device". Unused images and build cache go before each
-      # pull; what is running is never touched, and every image is in ghcr.
-      # Pulls were riding on a login somebody typed on the server once, and
-      # the day it stopped working every deploy died with "denied". The job
-      # signs in itself, with the token the run already holds.
+      # Les images sont privées sur ghcr.io : sans cette étape, le runner ne
+      # peut pas les tirer — et un pull refusé est arrivé sous la forme d'un job
+      # qui pend dix minutes puis tombe sans journal.
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -224,28 +288,49 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Make room
-        shell: bash
-        run: |
-          docker image prune -af || true
-          docker builder prune -af || true
-
       - name: Pull deployment images
         shell: bash
         run: |
-          cd "${{ env.STAGING_DEPLOY_PATH }}"
-          # One image at a time: the server is small and shared, and unpacking
-          # several images at once has starved the sites already running on it.
-          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "${{ env.COMPOSE_STAGING_FILE }}" pull
+          cd "$DEPLOY_PATH"
+          # Une image à la fois : le serveur est petit et partagé, et déballer
+          # quatre images d'un coup a affamé les sites qui y tournent déjà.
+          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "$COMPOSE_FILE" pull
+
+      - name: Back up before deploying
+        shell: bash
+        run: bash scripts/ops/backup.sh "$ENVIRONMENT" pre-deploy
 
       - name: Deploy containers
         shell: bash
         run: |
-          cd "${{ env.STAGING_DEPLOY_PATH }}"
-          docker compose -f "${{ env.COMPOSE_STAGING_FILE }}" up -d
+          cd "$DEPLOY_PATH"
+          docker compose -f "$COMPOSE_FILE" up -d
 
-      # The deploy leaves the images it replaced behind, untagged. Only those
-      # are removed: never a volume, never an image another project still uses.
+      # Voir la note du même endroit dans le job de production. Par le réseau
+      # docker et non par l'URL publique : staging est derrière basic-auth@file,
+      # une vérification publique n'y verrait qu'un 401 et ne prouverait rien.
+      - name: Smoke check
+        shell: bash
+        run: bash scripts/ops/smoke.sh "$ENVIRONMENT"
+
+      # Chaque déploiement tire de nouvelles images ; les précédentes restent,
+      # sans étiquette. Le 11.10.2026, 382 d'entre elles (63 Go) avaient rempli
+      # le disque du serveur, et le déploiement de recette ne pouvait plus
+      # tirer. Seules les images pendantes partent : aucune image utilisée par
+      # un conteneur, ni aucune étiquetée — un retour arrière se retire de GHCR.
+      # Jamais `prune -a` ni `builder prune` ici : le serveur est partagé, ils
+      # emporteraient les images et le cache des autres projets.
       - name: Remove superseded images
+        if: success()
         shell: bash
         run: docker image prune -f
+
+      # Quand un conteneur ne démarre pas, la seule trace utile est son journal —
+      # et il est sur le serveur, pas dans GitHub. On le remonte ici.
+      - name: Container logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          cd "$DEPLOY_PATH"
+          docker compose -f "$COMPOSE_FILE" ps -a || true
+          docker compose -f "$COMPOSE_FILE" logs --tail 120 || true

@@ -1,0 +1,174 @@
+name: Ops (sauvegardes, restauration, retour en arrière)
+
+# Les sauvegardes du projet (base + fichiers envoyés) sur le serveur, leur copie chiffrée hors du serveur, et le
+# chemin du retour :
+# - chaque nuit, les deux environnements : sauvegarde, vérification à blanc, copie hors serveur ;
+# - à la demande : sauvegarder, lister, vérifier, restaurer (avec la version qui va avec), revenir à une version
+#   antérieure, copier hors serveur, rapatrier une copie.
+# Procédure et test : docs/sauvegardes.md. Tourne sur le runner auto-hébergé, c'est-à-dire sur le serveur lui-même.
+# Ce fichier est le même dans tous les dépôts du serveur : tout ce qui est propre au projet est dans
+# scripts/ops/env.sh. Un projet sans recette retire « staging » de la matrice et de la liste des environnements.
+on:
+  schedule:
+    - cron: "30 1 * * *" # 03:30 en Suisse l'été, 02:30 l'hiver — avant la première réservation du matin
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "backup · list · verify · restore (sauvegarde + sa version) · rollback (version antérieure, données gardées) · offsite-push · offsite-pull"
+        required: true
+        default: backup
+        type: choice
+        options: [backup, list, verify, restore, rollback, offsite-push, offsite-pull]
+      environment:
+        description: "Environnement"
+        required: true
+        default: staging
+        type: choice
+        options: [staging, production]
+      backup:
+        description: "verify / restore / offsite-pull : nom de la sauvegarde (voir « list »), ou latest"
+        required: false
+        default: latest
+        type: string
+      version:
+        description: "restore / rollback : la version à lancer — un tag de version (v0.18.0) ou le sha d'un commit (staging)"
+        required: false
+        default: ""
+        type: string
+      confirm:
+        description: "restore / rollback : retaper le nom de l'environnement"
+        required: false
+        default: ""
+        type: string
+
+env:
+  # Vides tant que la copie hors serveur n'est pas configurée : offsite.sh le dit et ne fait rien.
+  OFFSITE_WEBDAV_URL: ${{ secrets.OFFSITE_WEBDAV_URL }}
+  OFFSITE_WEBDAV_USER: ${{ secrets.OFFSITE_WEBDAV_USER }}
+  OFFSITE_WEBDAV_PASS: ${{ secrets.OFFSITE_WEBDAV_PASS }}
+  OFFSITE_CRYPT_PASSWORD: ${{ secrets.OFFSITE_CRYPT_PASSWORD }}
+  OFFSITE_CRYPT_SALT: ${{ secrets.OFFSITE_CRYPT_SALT }}
+  OFFSITE_RETENTION_DAYS: ${{ vars.OFFSITE_RETENTION_DAYS }}
+
+jobs:
+  nightly:
+    if: github.event_name == 'schedule'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        environment: [production, staging]
+    # Le même groupe que le déploiement de cet environnement (deploy.yml) : une sauvegarde de la nuit, un
+    # déploiement et une restauration du même environnement s'attendent au lieu de se croiser.
+    concurrency:
+      group: server-${{ github.repository }}-${{ matrix.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sauvegarde de la nuit
+        id: backup
+        run: bash scripts/ops/backup.sh ${{ matrix.environment }} nightly
+      # Une sauvegarde qu'on n'a jamais restaurée est une hypothèse : chaque nuit, elle l'est, à blanc.
+      - name: Vérification à blanc
+        run: bash scripts/ops/verify.sh ${{ matrix.environment }} "${{ steps.backup.outputs.name || 'latest' }}"
+      - name: Copie hors serveur
+        run: bash scripts/ops/offsite.sh push ${{ matrix.environment }}
+
+  manual:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+    # Voir la note du même endroit dans le job de la nuit.
+    concurrency:
+      group: server-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      OPERATION: ${{ inputs.operation }}
+    steps:
+      - name: Checkout (scripts)
+        uses: actions/checkout@v4
+        with:
+          path: ops
+
+      - name: Refuser une restauration ou un retour sans confirmation ni version
+        if: inputs.operation == 'restore' || inputs.operation == 'rollback'
+        run: |
+          [ "${{ inputs.confirm }}" = "$ENVIRONMENT" ] || { echo "::error::Taper « $ENVIRONMENT » dans confirm pour $OPERATION $ENVIRONMENT"; exit 1; }
+          [ -n "${{ inputs.version }}" ] || { echo "::error::$OPERATION exige une version (tag de version ou sha de commit)"; exit 1; }
+
+      - name: Sauvegarder
+        if: inputs.operation == 'backup'
+        run: bash ops/scripts/ops/backup.sh "$ENVIRONMENT" manual
+
+      - name: Lister les sauvegardes
+        if: inputs.operation == 'list'
+        run: bash ops/scripts/ops/list.sh "$ENVIRONMENT"
+
+      - name: Vérifier une sauvegarde à blanc
+        if: inputs.operation == 'verify'
+        run: bash ops/scripts/ops/verify.sh "$ENVIRONMENT" "${{ inputs.backup }}"
+
+      - name: Copier hors serveur
+        if: inputs.operation == 'offsite-push'
+        run: bash ops/scripts/ops/offsite.sh push "$ENVIRONMENT"
+
+      - name: Rapatrier une copie
+        if: inputs.operation == 'offsite-pull'
+        run: |
+          bash ops/scripts/ops/offsite.sh pull "$ENVIRONMENT" "${{ inputs.backup }}"
+          bash ops/scripts/ops/verify.sh "$ENVIRONMENT" "${{ inputs.backup }}"
+
+      # La version à lancer : son compose vient de ce commit, ses images portent le même tag.
+      - name: Checkout de la version à lancer
+        if: inputs.operation == 'restore' || inputs.operation == 'rollback'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+          path: app
+
+      - name: Restaurer la sauvegarde
+        if: inputs.operation == 'restore'
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: bash ops/scripts/ops/restore.sh "$ENVIRONMENT" "${{ inputs.backup }}"
+
+      - name: Sauvegarder avant de revenir en arrière
+        if: inputs.operation == 'rollback'
+        run: bash ops/scripts/ops/backup.sh "$ENVIRONMENT" "pre-rollback"
+
+      # Par l'action et non par un `docker login` écrit à la main : le jeton ne passe par aucune ligne de commande,
+      # et l'action le retire du serveur à la fin du job.
+      - name: Se connecter à GHCR
+        if: inputs.operation == 'restore' || inputs.operation == 'rollback'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lancer la version
+        if: inputs.operation == 'restore' || inputs.operation == 'rollback'
+        run: |
+          source ops/scripts/ops/env.sh "$ENVIRONMENT"
+          VERSION="${{ inputs.version }}"
+          # Un tag de version est un tag d'image ; un commit est tagué par son sha complet.
+          case "$VERSION" in v*) TAG="$VERSION" ;; *) TAG="$(git -C app rev-parse HEAD)" ;; esac
+          echo "Lancement de $ENVIRONMENT sur le tag d'image $TAG"
+          install -Dm644 "app/$COMPOSE_FILE" "$DEPLOY_PATH/$COMPOSE_FILE"
+          sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$TAG/" "$DEPLOY_PATH/.env"
+          cd "$DEPLOY_PATH"
+          # Une image à la fois : le serveur est petit et partagé.
+          COMPOSE_PARALLEL_LIMIT=1 docker compose -f "$COMPOSE_FILE" pull
+          docker compose -f "$COMPOSE_FILE" up -d
+
+      - name: Attendre l'API
+        if: inputs.operation == 'restore' || inputs.operation == 'rollback'
+        run: bash ops/scripts/ops/wait-api.sh "$ENVIRONMENT"
